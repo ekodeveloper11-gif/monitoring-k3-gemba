@@ -157,6 +157,14 @@
                     <span>Saya memahami bahwa data database saat ini akan diganti dengan isi file <code>.sql</code> yang saya pilih.</span>
                 </label>
 
+                <label class="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                    <input type="checkbox"
+                           name="convert_sqlite"
+                           value="1"
+                           class="mt-0.5 h-4 w-4 rounded border-slate-300 text-beva-600 focus:ring-beva-500">
+                    <span>Konversi otomatis <strong>SQLite &rarr; MySQL</strong> jika file yang diunggah adalah dump SQLite.</span>
+                </label>
+
                 <div class="flex justify-end">
                     <button type="submit"
                             class="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-sm transition hover:bg-red-700">
@@ -208,6 +216,20 @@
                                                 Auto Pre-Restore
                                             </span>
                                         @endif
+                                        @if($item['dialect'] === 'sqlite')
+                                            <span class="rounded-full bg-sky-100 px-2 py-0.5 font-sans text-[10px] font-bold text-sky-800 dark:bg-sky-900/50 dark:text-sky-300">
+                                                SQLite
+                                            </span>
+                                        @elseif($item['dialect'] === 'mysql')
+                                            <span class="rounded-full bg-emerald-100 px-2 py-0.5 font-sans text-[10px] font-bold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">
+                                                MySQL
+                                            </span>
+                                        @endif
+                                        @if($item['is_converted'])
+                                            <span class="rounded-full bg-beva-100 px-2 py-0.5 font-sans text-[10px] font-bold text-beva-800 dark:bg-beva-900/50 dark:text-beva-200">
+                                                Hasil Konversi
+                                            </span>
+                                        @endif
                                     </div>
                                 </td>
                                 <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap dark:text-slate-300">
@@ -222,6 +244,18 @@
                                            class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700 transition hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">
                                             Download
                                         </a>
+
+                                        @if($item['dialect'] === 'sqlite')
+                                            <form method="POST"
+                                                  action="{{ route('database-backup.convert', $item['filename']) }}"
+                                                  onsubmit="return confirm('Konversi file SQLite {{ $item['filename'] }} menjadi dump MySQL? File baru akan dibuat tanpa mengubah file asli.')">
+                                                @csrf
+                                                <button type="submit"
+                                                        class="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-bold text-sky-700 transition hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300">
+                                                    Konversi ke MySQL
+                                                </button>
+                                            </form>
+                                        @endif
 
                                         <form method="POST"
                                               action="{{ route('database-backup.restore') }}"

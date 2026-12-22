@@ -192,6 +192,7 @@ Route::middleware(['auth', 'active'])->group(function () {
         Route::post('/database-backup/create', [DatabaseBackupController::class, 'create'])->name('database-backup.create');
         Route::get('/database-backup/download/{filename}', [DatabaseBackupController::class, 'download'])->name('database-backup.download');
         Route::post('/database-backup/restore', [DatabaseBackupController::class, 'restore'])->name('database-backup.restore');
+        Route::post('/database-backup/convert/{filename}', [DatabaseBackupController::class, 'convert'])->name('database-backup.convert');
         Route::delete('/database-backup/{filename}', [DatabaseBackupController::class, 'destroy'])->name('database-backup.destroy');
     });
 });

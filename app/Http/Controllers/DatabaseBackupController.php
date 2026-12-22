@@ -90,6 +90,31 @@ class DatabaseBackupController extends Controller
     }
 
     /**
+     * Konversi file backup dump SQLite di server menjadi file *-mysql.sql.
+     */
+    public function convert(string $filename): RedirectResponse
+    {
+        try {
+            $result = $this->backupService->convertBackupFileToMysql($filename);
+            $entry = $result['entry'];
+
+            $message = "File {$filename} berhasil dikonversi menjadi {$entry['filename']} ({$entry['size_human']}). Silakan restore file hasil konversi tersebut.";
+
+            if ($result['report']['warnings'] !== []) {
+                $message .= ' Catatan: '.implode(' ', $result['report']['warnings']);
+            }
+
+            return redirect()
+                ->route('database-backup.index')
+                ->with('success', $message);
+        } catch (Throwable $e) {
+            return redirect()
+                ->route('database-backup.index')
+                ->with('error', 'Gagal mengonversi file SQL: '.$e->getMessage());
+        }
+    }
+
+    /**
      * Restore database dari file .sql (baik hasil upload maupun dari riwayat backup di server).
      */
     public function restore(Request $request): RedirectResponse
@@ -127,7 +152,7 @@ class DatabaseBackupController extends Controller
                 $sourceLabel = basename($path);
             }
 
-            $result = $this->backupService->restoreFromSql($sql);
+            $result = $this->backupService->restoreFromSql($sql, $request->boolean('convert_sqlite'));
 
             return redirect()
                 ->route('database-backup.index')

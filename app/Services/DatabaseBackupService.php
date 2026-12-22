@@ -14,8 +14,9 @@ class DatabaseBackupService
 {
     protected string $backupDir;
 
-    public function __construct()
-    {
+    public function __construct(
+        protected SqlDialectConverter $converter
+    ) {
         $this->backupDir = storage_path('app/backups');
     }
 
@@ -228,6 +229,87 @@ class DatabaseBackupService
     }
 
     /**
+     * Deteksi dialek file backup .sql tanpa membaca seluruh isi file.
+     */
+    public function detectFileDialect(string $path): string
+    {
+        $handle = @fopen($path, 'rb');
+        if ($handle === false) {
+            return SqlDialectConverter::DIALECT_UNKNOWN;
+        }
+
+        $head = (string) fread($handle, 8192);
+        fclose($handle);
+
+        return $this->converter->detectDialect($head);
+    }
+
+    /**
+     * Konversi dump SQLite (string) menjadi dump MySQL.
+     *
+     * @return array{sql: string, report: array{tables: array<int, array<string, mixed>>, warnings: array<int, string>, errors: array<int, string>}}
+     */
+    public function convertSqlToMysql(string $sql): array
+    {
+        $dialect = $this->converter->detectDialect($sql);
+
+        if ($dialect === SqlDialectConverter::DIALECT_MYSQL) {
+            throw new RuntimeException('File SQL sudah berformat MySQL, tidak perlu dikonversi.');
+        }
+
+        if ($dialect === SqlDialectConverter::DIALECT_UNKNOWN) {
+            throw new RuntimeException('Dialek file SQL tidak dikenali. Konversi hanya mendukung dump SQLite.');
+        }
+
+        $targetSchema = [];
+        if (DB::connection()->getDriverName() === 'mysql') {
+            $targetSchema = $this->converter->buildTargetSchema(DB::connection()->getPdo());
+        }
+
+        $result = $this->converter->convertSqliteToMysql($sql, $targetSchema);
+
+        if ($result['report']['errors'] !== []) {
+            throw new RuntimeException("Konversi SQLite ke MySQL gagal:\n- ".implode("\n- ", $result['report']['errors']));
+        }
+
+        if ($result['sql'] === '') {
+            throw new RuntimeException('Konversi SQLite ke MySQL tidak menghasilkan pernyataan SQL apa pun.');
+        }
+
+        return $result;
+    }
+
+    /**
+     * Konversi salah satu file backup di server menjadi file *-mysql.sql.
+     *
+     * @return array{entry: array<string, mixed>, report: array{tables: array<int, array<string, mixed>>, warnings: array<int, string>, errors: array<int, string>}}
+     */
+    public function convertBackupFileToMysql(string $filename): array
+    {
+        $path = $this->resolveBackupPath($filename);
+        $sql = File::get($path);
+
+        $result = $this->convertSqlToMysql($sql);
+
+        $base = preg_replace('/\.sql$/i', '', basename($path)) ?: 'backup-k3';
+        $outputName = $base.'-mysql.sql';
+        $outputPath = $this->backupDir.DIRECTORY_SEPARATOR.$outputName;
+
+        $counter = 1;
+        while (File::exists($outputPath)) {
+            $outputName = $base.'-mysql-'.$counter++.'.sql';
+            $outputPath = $this->backupDir.DIRECTORY_SEPARATOR.$outputName;
+        }
+
+        File::put($outputPath, $result['sql']);
+
+        return [
+            'entry' => $this->formatFileEntry($outputPath),
+            'report' => $result['report'],
+        ];
+    }
+
+    /**
      * Ambil path absolut file backup yang aman (validasi anti path traversal).
      */
     public function resolveBackupPath(string $filename): string
@@ -254,42 +336,43 @@ class DatabaseBackupService
     /**
      * Restore database dari string SQL.
      * Otomatis membuat snapshot cadangan (auto-pre-restore-*.sql) sebelum eksekusi.
+     *
+     * @param  bool  $convertSqlite  Konversi otomatis dump SQLite ke MySQL bila database aktif MySQL.
      */
-    public function restoreFromSql(string $sql): array
+    public function restoreFromSql(string $sql, bool $convertSqlite = false): array
     {
-        $trimmed = trim($sql);
+        $trimmed = preg_replace('/^\xEF\xBB\xBF/', '', $sql) ?? $sql;
+        $trimmed = trim($trimmed);
         if ($trimmed === '' || (! preg_match('/\b(CREATE\s+TABLE|INSERT\s+INTO)\b/i', $trimmed))) {
             throw new RuntimeException('File SQL tidak valid atau tidak berisi perintah CREATE TABLE / INSERT INTO.');
+        }
+
+        $driver = DB::connection()->getDriverName();
+        $pdo = DB::connection()->getPdo();
+        $expectedDialect = $driver === 'sqlite' ? SqlDialectConverter::DIALECT_SQLITE : SqlDialectConverter::DIALECT_MYSQL;
+        $sourceDialect = $this->converter->detectDialect($trimmed);
+
+        if ($sourceDialect !== SqlDialectConverter::DIALECT_UNKNOWN && $sourceDialect !== $expectedDialect) {
+            if ($convertSqlite
+                && $sourceDialect === SqlDialectConverter::DIALECT_SQLITE
+                && $driver === 'mysql') {
+                $trimmed = $this->convertSqlToMysql($trimmed)['sql'];
+            } else {
+                throw new RuntimeException($this->dialectMismatchMessage($sourceDialect, $driver));
+            }
+        }
+
+        $sourceDialect = $this->converter->detectDialect($trimmed);
+        if ($sourceDialect !== SqlDialectConverter::DIALECT_UNKNOWN && $sourceDialect !== $expectedDialect) {
+            throw new RuntimeException($this->dialectMismatchMessage($sourceDialect, $driver));
         }
 
         // Buat backup pengaman otomatis sebelum restore
         $safetySnapshot = $this->createBackupFile('auto-pre-restore');
         $safetyPath = $this->resolveBackupPath($safetySnapshot['filename']);
 
-        $driver = DB::connection()->getDriverName();
-        $pdo = DB::connection()->getPdo();
-
         try {
-            if ($driver === 'sqlite') {
-                // Pastikan tidak ada transaksi menggantung sebelum menjalankan dump
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-
-                // Hapus tabel lama agar tidak bentrok dengan DDL di file SQL
-                $pdo->exec('PRAGMA foreign_keys = OFF;');
-                $pdo->exec($trimmed);
-                $pdo->exec('PRAGMA foreign_keys = ON;');
-            } else {
-                // MySQL / MariaDB: jalankan per statement dengan pemisah aman
-                $pdo->exec('SET FOREIGN_KEY_CHECKS = 0;');
-                foreach ($this->splitSqlStatements($trimmed) as $statement) {
-                    if ($statement !== '') {
-                        $pdo->exec($statement);
-                    }
-                }
-                $pdo->exec('SET FOREIGN_KEY_CHECKS = 1;');
-            }
+            $this->executeSqlForDriver($trimmed, $driver, $pdo);
 
             Cache::flush();
 
@@ -297,23 +380,104 @@ class DatabaseBackupService
                 'safety_snapshot' => $safetySnapshot['filename'],
             ];
         } catch (Throwable $e) {
-            // Rollback otomatis ke snapshot sebelum restore jika gagal
-            try {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                $rollbackSql = File::get($safetyPath);
-                if ($driver === 'sqlite') {
-                    $pdo->exec('PRAGMA foreign_keys = OFF;');
-                    $pdo->exec($rollbackSql);
-                    $pdo->exec('PRAGMA foreign_keys = ON;');
-                }
-            } catch (Throwable) {
-                // Abaikan error sekunder saat rollback
+            $recoveryNote = $this->recoverFromSnapshot($safetyPath, $driver, $pdo);
+
+            throw new RuntimeException('Gagal merestore database SQL: '.$e->getMessage().$recoveryNote, 0, $e);
+        }
+    }
+
+    /**
+     * Eksekusi kumpulan pernyataan SQL sesuai driver koneksi aktif.
+     */
+    protected function executeSqlForDriver(string $sql, string $driver, PDO $pdo): void
+    {
+        if ($driver === 'sqlite') {
+            // Pastikan tidak ada transaksi menggantung sebelum menjalankan dump
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
             }
 
-            throw new RuntimeException('Gagal merestore database SQL: '.$e->getMessage(), 0, $e);
+            $pdo->exec('PRAGMA foreign_keys = OFF;');
+
+            try {
+                $pdo->exec($sql);
+            } finally {
+                $pdo->exec('PRAGMA foreign_keys = ON;');
+            }
+
+            return;
         }
+
+        // MySQL / MariaDB: jalankan per statement dengan pemisah aman.
+        // DDL MySQL meng-commit otomatis, sehingga START TRANSACTION hanya membantu
+        // untuk pernyataan DML; pemulihan penuh tetap mengandalkan snapshot.
+        $pdo->exec('SET FOREIGN_KEY_CHECKS = 0;');
+        $pdo->exec('SET UNIQUE_CHECKS = 0;');
+        $pdo->exec('START TRANSACTION;');
+
+        try {
+            foreach ($this->splitSqlStatements($sql) as $statement) {
+                if ($statement !== '') {
+                    $pdo->exec($statement);
+                }
+            }
+            $pdo->exec('COMMIT;');
+        } catch (Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK;');
+            } catch (Throwable) {
+                // Abaikan; transaksi mungkin sudah ter-commit oleh DDL.
+            }
+
+            throw $e;
+        } finally {
+            try {
+                $pdo->exec('SET UNIQUE_CHECKS = 1;');
+                $pdo->exec('SET FOREIGN_KEY_CHECKS = 1;');
+            } catch (Throwable) {
+                // Abaikan kegagalan reset session variable.
+            }
+        }
+    }
+
+    /**
+     * Pulihkan database dari snapshot pengaman bila restore gagal.
+     *
+     * @return string Catatan tambahan untuk pesan error.
+     */
+    protected function recoverFromSnapshot(string $safetyPath, string $driver, PDO $pdo): string
+    {
+        try {
+            $rollbackSql = File::get($safetyPath);
+            $this->executeSqlForDriver($rollbackSql, $driver, $pdo);
+
+            return ' Database telah dipulihkan otomatis dari snapshot '.basename($safetyPath).'.';
+        } catch (Throwable $recoveryError) {
+            return ' PERINGATAN: pemulihan otomatis dari snapshot '.basename($safetyPath).' juga gagal ('.$recoveryError->getMessage().'). Silakan restore manual snapshot tersebut.';
+        }
+    }
+
+    protected function dialectMismatchMessage(string $sourceDialect, string $driver): string
+    {
+        $sourceLabel = match ($sourceDialect) {
+            SqlDialectConverter::DIALECT_SQLITE => 'SQLite',
+            SqlDialectConverter::DIALECT_MYSQL => 'MySQL/MariaDB',
+            default => strtoupper($sourceDialect),
+        };
+
+        $targetLabel = $driver === 'sqlite'
+            ? 'SQLite'
+            : ($driver === 'mysql' ? 'MySQL/MariaDB' : strtoupper($driver));
+
+        $message = "File SQL ini adalah dump {$sourceLabel}, sedangkan database aktif memakai {$targetLabel}.";
+
+        if ($sourceDialect === SqlDialectConverter::DIALECT_SQLITE && $driver === 'mysql') {
+            $message .= ' Centang opsi "Konversi otomatis SQLite → MySQL" saat restore, atau klik tombol "Konversi ke MySQL" pada daftar arsip (CLI: php artisan db:convert-sqlite-dump <file>).';
+        } else {
+            $message .= ' Gunakan file dump yang sesuai dengan database aktif.';
+        }
+
+        return $message;
     }
 
     /**
@@ -427,6 +591,8 @@ class DatabaseBackupService
             'timestamp' => $mtime,
             'created_at' => Carbon::createFromTimestamp($mtime)->translatedFormat('d M Y H:i:s').' WIB',
             'is_auto' => str_starts_with(basename($path), 'auto-pre-restore-'),
+            'is_converted' => str_contains(basename($path), '-mysql'),
+            'dialect' => $this->detectFileDialect($path),
         ];
     }
 

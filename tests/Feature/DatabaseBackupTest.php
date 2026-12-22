@@ -123,4 +123,68 @@ class DatabaseBackupTest extends TestCase
 
         $this->assertFalse(File::exists($sqlPath));
     }
+
+    public function test_restore_rejects_dump_with_wrong_dialect_before_touching_data(): void
+    {
+        $admin = User::where('email', 'admin@bevananda.co.id')->firstOrFail();
+        $service = app(DatabaseBackupService::class);
+
+        $filename = 'mysql-dialect-fixture.sql';
+        $this->createdBackupFiles[] = $filename;
+        File::put(
+            storage_path('app/backups/'.$filename),
+            "SET FOREIGN_KEY_CHECKS = 0;\nCREATE TABLE `departments` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB;\n"
+        );
+
+        $beforeFiles = collect($service->listBackups())->pluck('filename')->all();
+
+        $this->actingAs($admin)
+            ->post(route('database-backup.restore'), [
+                'server_filename' => $filename,
+                'confirm_restore' => '1',
+            ])
+            ->assertRedirect(route('database-backup.index'))
+            ->assertSessionHas('error');
+
+        $this->assertStringContainsString('dump MySQL/MariaDB', (string) session('error'));
+        $this->assertStringContainsString('database aktif memakai SQLite', (string) session('error'));
+
+        // Tidak boleh ada snapshot baru karena restore ditolak sebelum eksekusi
+        $afterFiles = collect($service->listBackups())->pluck('filename')->all();
+        $this->assertSame($beforeFiles, $afterFiles);
+
+        // Data lama tetap utuh
+        $this->assertDatabaseHas('departments', ['code' => 'AI']);
+    }
+
+    public function test_admin_can_convert_stored_sqlite_backup_to_mysql_file(): void
+    {
+        $admin = User::where('email', 'admin@bevananda.co.id')->firstOrFail();
+
+        $filename = 'sqlite-fixture-source.sql';
+        $this->createdBackupFiles[] = $filename;
+        $this->createdBackupFiles[] = 'sqlite-fixture-source-mysql.sql';
+
+        File::put(storage_path('app/backups/'.$filename), <<<'SQL'
+PRAGMA foreign_keys = OFF;
+BEGIN TRANSACTION;
+CREATE TABLE "departments" ("id" integer not null primary key autoincrement, "code" varchar not null, "name" varchar not null);
+INSERT INTO "departments" ("id", "code", "name") VALUES (1, 'K3', 'Keselamatan');
+COMMIT;
+PRAGMA foreign_keys = ON;
+SQL);
+
+        $this->actingAs($admin)
+            ->post(route('database-backup.convert', $filename))
+            ->assertRedirect(route('database-backup.index'))
+            ->assertSessionHas('success');
+
+        $outputPath = storage_path('app/backups/sqlite-fixture-source-mysql.sql');
+        $this->assertTrue(File::exists($outputPath));
+
+        $converted = File::get($outputPath);
+        $this->assertStringContainsString('CREATE TABLE `departments`', $converted);
+        $this->assertStringContainsString('ENGINE=InnoDB', $converted);
+        $this->assertStringNotContainsString('PRAGMA', $converted);
+    }
 }
