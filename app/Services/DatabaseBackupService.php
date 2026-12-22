@@ -78,6 +78,8 @@ class DatabaseBackupService
      */
     public function generateSqlDump(): string
     {
+        $this->prepareLongRunningOperation();
+
         $pdo = DB::connection()->getPdo();
         $driver = DB::connection()->getDriverName();
         $now = now()->format('Y-m-d H:i:s');
@@ -116,12 +118,16 @@ class DatabaseBackupService
                         $columns
                     ));
 
-                    foreach ($rows as $row) {
-                        $values = [];
-                        foreach ($columns as $col) {
-                            $values[] = $this->quoteSqlValue($pdo, $row->{$col});
+                    foreach ($rows->chunk(500) as $chunk) {
+                        $valueGroups = [];
+                        foreach ($chunk as $row) {
+                            $values = [];
+                            foreach ($columns as $col) {
+                                $values[] = $this->quoteSqlValue($pdo, $row->{$col});
+                            }
+                            $valueGroups[] = '('.implode(', ', $values).')';
                         }
-                        $lines[] = "INSERT INTO {$quotedTable} ({$quotedCols}) VALUES (".implode(', ', $values).');';
+                        $lines[] = "INSERT INTO {$quotedTable} ({$quotedCols}) VALUES ".implode(', ', $valueGroups).';';
                     }
                 }
                 $lines[] = '';
@@ -165,12 +171,16 @@ class DatabaseBackupService
                         $columns
                     ));
 
-                    foreach ($rows as $row) {
-                        $values = [];
-                        foreach ($columns as $col) {
-                            $values[] = $this->quoteSqlValue($pdo, $row->{$col});
+                    foreach ($rows->chunk(500) as $chunk) {
+                        $valueGroups = [];
+                        foreach ($chunk as $row) {
+                            $values = [];
+                            foreach ($columns as $col) {
+                                $values[] = $this->quoteSqlValue($pdo, $row->{$col});
+                            }
+                            $valueGroups[] = '('.implode(', ', $values).')';
                         }
-                        $lines[] = "INSERT INTO {$quotedTable} ({$quotedCols}) VALUES (".implode(', ', $values).');';
+                        $lines[] = "INSERT INTO {$quotedTable} ({$quotedCols}) VALUES ".implode(', ', $valueGroups).';';
                     }
                 }
                 $lines[] = '';
@@ -187,6 +197,7 @@ class DatabaseBackupService
      */
     public function createBackupFile(string $prefix = 'backup-k3'): array
     {
+        $this->prepareLongRunningOperation();
         $this->ensureBackupDirectory();
 
         $safePrefix = preg_replace('/[^A-Za-z0-9_-]/', '', $prefix) ?: 'backup-k3';
@@ -251,6 +262,8 @@ class DatabaseBackupService
      */
     public function convertSqlToMysql(string $sql): array
     {
+        $this->prepareLongRunningOperation();
+
         $dialect = $this->converter->detectDialect($sql);
 
         if ($dialect === SqlDialectConverter::DIALECT_MYSQL) {
@@ -341,6 +354,8 @@ class DatabaseBackupService
      */
     public function restoreFromSql(string $sql, bool $convertSqlite = false): array
     {
+        $this->prepareLongRunningOperation();
+
         $trimmed = preg_replace('/^\xEF\xBB\xBF/', '', $sql) ?? $sql;
         $trimmed = trim($trimmed);
         if ($trimmed === '' || (! preg_match('/\b(CREATE\s+TABLE|INSERT\s+INTO)\b/i', $trimmed))) {
@@ -416,7 +431,7 @@ class DatabaseBackupService
         $pdo->exec('START TRANSACTION;');
 
         try {
-            foreach ($this->splitSqlStatements($sql) as $statement) {
+            foreach ($this->batchInsertStatements($this->splitSqlStatements($sql)) as $statement) {
                 if ($statement !== '') {
                     $pdo->exec($statement);
                 }
@@ -478,6 +493,71 @@ class DatabaseBackupService
         }
 
         return $message;
+    }
+
+    /**
+     * Operasi backup/restore bisa memakan waktu lebih dari batas eksekusi PHP (30 detik).
+     */
+    protected function prepareLongRunningOperation(): void
+    {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(0);
+        }
+
+        if (function_exists('ignore_user_abort')) {
+            @ignore_user_abort(true);
+        }
+    }
+
+    /**
+     * Gabungkan INSERT berurutan dengan tabel & kolom yang sama menjadi multi-row INSERT
+     * agar restore jauh lebih cepat (mengurangi round-trip ke server database).
+     *
+     * @param  array<int, string>  $statements
+     * @return array<int, string>
+     */
+    protected function batchInsertStatements(array $statements, int $maxRows = 500, int $maxBytes = 1048576): array
+    {
+        $result = [];
+        $prefix = null;
+        $valueParts = [];
+        $bytes = 0;
+
+        $flush = function () use (&$result, &$prefix, &$valueParts, &$bytes): void {
+            if ($prefix !== null && $valueParts !== []) {
+                $result[] = $prefix.implode(', ', $valueParts).';';
+            }
+            $prefix = null;
+            $valueParts = [];
+            $bytes = 0;
+        };
+
+        foreach ($statements as $statement) {
+            if (preg_match('/^(INSERT\s+(?:IGNORE\s+)?INTO\s+`(?:[^`]|``)+`\s*\([^)]*\)\s+VALUES\s+)(.+)$/is', $statement, $matches)) {
+                $statementPrefix = $matches[1];
+                $values = trim($matches[2]);
+
+                if ($prefix !== null
+                    && ($prefix !== $statementPrefix
+                        || count($valueParts) >= $maxRows
+                        || $bytes + strlen($values) > $maxBytes)) {
+                    $flush();
+                }
+
+                $prefix = $statementPrefix;
+                $valueParts[] = $values;
+                $bytes += strlen($values);
+
+                continue;
+            }
+
+            $flush();
+            $result[] = $statement;
+        }
+
+        $flush();
+
+        return $result;
     }
 
     /**

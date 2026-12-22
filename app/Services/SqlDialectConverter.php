@@ -97,6 +97,8 @@ class SqlDialectConverter
         $inserts = [];
         /** @var array<int, string> $indexStatements */
         $indexStatements = [];
+        /** @var array<string, bool> $seenIndexes */
+        $seenIndexes = [];
         /** @var array<int, string> $otherStatements */
         $otherStatements = [];
 
@@ -198,6 +200,26 @@ class SqlDialectConverter
             }
 
             if (preg_match('/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i', $statement)) {
+                $indexInfo = $this->parseCreateIndex($statement);
+
+                if ($indexInfo !== null) {
+                    [$indexName, $indexTable] = $indexInfo;
+                    $indexKey = strtolower($indexName);
+
+                    // Index sudah tercakup pada DDL tabel (mis. skema MySQL target / constraint UNIQUE)
+                    if (isset($tableDdl[$indexTable]) && stripos($tableDdl[$indexTable], '`'.$indexName.'`') !== false) {
+                        continue;
+                    }
+
+                    if (isset($seenIndexes[$indexKey])) {
+                        $this->warnings[] = "Index `{$indexName}` duplikat dilewati.";
+
+                        continue;
+                    }
+
+                    $seenIndexes[$indexKey] = true;
+                }
+
                 $indexStatements[] = $this->convertIdentifiers($statement).';';
 
                 continue;
@@ -354,6 +376,21 @@ class SqlDialectConverter
         }
 
         return $schema;
+    }
+
+    /**
+     * @return array{0: string, 1: string}|null [nama index, nama tabel]
+     */
+    protected function parseCreateIndex(string $statement): ?array
+    {
+        $identifier = $this->identifierPattern();
+        $pattern = '/^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?('.$identifier.')\s+ON\s+('.$identifier.')/is';
+
+        if (! preg_match($pattern, $statement, $matches)) {
+            return null;
+        }
+
+        return [$this->unquoteIdentifier($matches[1]), $this->unquoteIdentifier($matches[2])];
     }
 
     /**

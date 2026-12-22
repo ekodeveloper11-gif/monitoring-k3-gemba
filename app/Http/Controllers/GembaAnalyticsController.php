@@ -11,6 +11,7 @@ use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -28,7 +29,7 @@ class GembaAnalyticsController extends Controller
     {
         $currentYear = (int) now()->year;
         $years = GembaWalk::query()
-            ->selectRaw("DISTINCT CAST(strftime('%Y', inspection_date) AS INTEGER) as yr")
+            ->selectRaw('DISTINCT '.$this->yearExpression('inspection_date').' as yr')
             ->pluck('yr')
             ->filter()
             ->push($currentYear)
@@ -246,7 +247,7 @@ class GembaAnalyticsController extends Controller
             $monthlyQuery->where('category', $categoryVal);
         }
         $monthlyByCatRaw = (clone $monthlyQuery)
-            ->selectRaw("CAST(strftime('%m', inspection_date) AS INTEGER) as m, category, COUNT(*) as total")
+            ->selectRaw($this->monthExpression('inspection_date').' as m, category, COUNT(*) as total')
             ->groupBy('m', 'category')
             ->get();
 
@@ -276,7 +277,7 @@ class GembaAnalyticsController extends Controller
             $yearlyQuery->where('category', $categoryVal);
         }
         $yearlyRaw = $yearlyQuery
-            ->selectRaw("CAST(strftime('%Y', inspection_date) AS INTEGER) as yr, COUNT(*) as total")
+            ->selectRaw($this->yearExpression('inspection_date').' as yr, COUNT(*) as total')
             ->groupBy('yr')
             ->orderBy('yr')
             ->pluck('total', 'yr');
@@ -372,5 +373,25 @@ class GembaAnalyticsController extends Controller
                 'values' => [$statusOpen, $statusInProgress, $statusWaitingApproval, $statusApproved],
             ],
         ];
+    }
+
+    /**
+     * Ekspresi SQL ekstrak bulan yang kompatibel dengan SQLite maupun MySQL/MariaDB.
+     */
+    private function monthExpression(string $column): string
+    {
+        return DB::connection()->getDriverName() === 'sqlite'
+            ? "CAST(strftime('%m', {$column}) AS INTEGER)"
+            : "MONTH({$column})";
+    }
+
+    /**
+     * Ekspresi SQL ekstrak tahun yang kompatibel dengan SQLite maupun MySQL/MariaDB.
+     */
+    private function yearExpression(string $column): string
+    {
+        return DB::connection()->getDriverName() === 'sqlite'
+            ? "CAST(strftime('%Y', {$column}) AS INTEGER)"
+            : "YEAR({$column})";
     }
 }

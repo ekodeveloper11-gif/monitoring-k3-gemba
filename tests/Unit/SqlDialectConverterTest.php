@@ -80,7 +80,7 @@ SQL));
 
         $result = $converter->convertSqliteToMysql($this->sqliteDump(), [
             'departments' => [
-                'ddl' => "CREATE TABLE `departments` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `code` varchar(50) NOT NULL,\n  `name` varchar(255) NOT NULL,\n  `description` longtext,\n  `is_active` tinyint(1) NOT NULL DEFAULT '1',\n  `created_at` datetime DEFAULT NULL,\n  `updated_at` datetime DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+                'ddl' => "CREATE TABLE `departments` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `code` varchar(50) NOT NULL,\n  `name` varchar(255) NOT NULL,\n  `description` longtext,\n  `is_active` tinyint(1) NOT NULL DEFAULT '1',\n  `created_at` datetime DEFAULT NULL,\n  `updated_at` datetime DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `departments_code_unique` (`code`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
                 'columns' => ['id', 'code', 'name', 'description', 'is_active', 'created_at', 'updated_at'],
             ],
         ]);
@@ -89,6 +89,8 @@ SQL));
         $this->assertStringContainsString("`code` varchar(50) NOT NULL", $result['sql']);
         $this->assertStringNotContainsString('`name` VARCHAR(255) NOT NULL', $result['sql']);
         $this->assertStringContainsString('INSERT INTO `departments`', $result['sql']);
+        // Index yang sudah ada di DDL tabel target tidak boleh dibuat ulang (mencegah error 1061 Duplicate key name)
+        $this->assertStringNotContainsString('CREATE UNIQUE INDEX', $result['sql']);
     }
 
     public function test_reports_unknown_columns_instead_of_losing_data(): void

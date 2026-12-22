@@ -187,4 +187,23 @@ SQL);
         $this->assertStringContainsString('ENGINE=InnoDB', $converted);
         $this->assertStringNotContainsString('PRAGMA', $converted);
     }
+
+    public function test_batches_consecutive_insert_statements_for_mysql_restore(): void
+    {
+        $service = app(DatabaseBackupService::class);
+        $method = new \ReflectionMethod($service, 'batchInsertStatements');
+        $method->setAccessible(true);
+
+        $result = $method->invoke($service, [
+            "INSERT INTO `t` (`a`, `b`) VALUES (1, 'x')",
+            "INSERT INTO `t` (`a`, `b`) VALUES (2, 'y')",
+            'COMMIT',
+            "INSERT INTO `t` (`a`, `b`) VALUES (3, 'z')",
+        ]);
+
+        $this->assertCount(3, $result);
+        $this->assertSame("INSERT INTO `t` (`a`, `b`) VALUES (1, 'x'), (2, 'y');", $result[0]);
+        $this->assertSame('COMMIT', $result[1]);
+        $this->assertSame("INSERT INTO `t` (`a`, `b`) VALUES (3, 'z');", $result[2]);
+    }
 }
