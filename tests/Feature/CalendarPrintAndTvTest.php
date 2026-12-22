@@ -183,6 +183,32 @@ class CalendarPrintAndTvTest extends TestCase
         $this->assertNotEmpty($payload['today']['departments']);
     }
 
+    public function test_public_tv_route_accessible_without_login(): void
+    {
+        $deptPd = Department::where('code', 'PD')->firstOrFail();
+        $admin = User::where('email', 'admin@bevananda.co.id')->firstOrFail();
+
+        SafetyRecord::create([
+            'department_id' => $deptPd->id,
+            'record_date' => now()->format('Y-m-d'),
+            'overall_status' => SafetyRecord::STATUS_OK,
+            'created_by' => $admin->id,
+        ]);
+
+        auth()->logout();
+
+        $this->get(route('tv'))
+            ->assertOk()
+            ->assertSee('Hari Tanpa LTI / Fatality')
+            ->assertSee(route('tv.data'), false)
+            ->assertSee(route('login'), false);
+
+        $this->getJson(route('tv.data'))
+            ->assertOk()
+            ->assertJsonPath('calendar.is_all_mode', true)
+            ->assertJsonStructure(['calendar', 'days_without_lti', 'safe_man_hours', 'today', 'recent_incidents']);
+    }
+
     public function test_days_without_lti_calculates_baseline_streaks_and_dynamic_tones(): void
     {
         $admin = User::where('email', 'admin@bevananda.co.id')->firstOrFail();

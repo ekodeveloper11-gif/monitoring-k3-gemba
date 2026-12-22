@@ -41,6 +41,12 @@ Route::middleware('guest')->group(function () {
 });
 
 // =========================================================================
+// MODE TV PUBLIK (TANPA LOGIN) — Kiosk Dashboard
+// =========================================================================
+Route::get('/tv', [CalendarController::class, 'tv'])->name('tv');
+Route::get('/tv/data', [CalendarController::class, 'tvData'])->name('tv.data');
+
+// =========================================================================
 // ROUTE TERAUTENTIKASI (SEMUA ROLE AKTIF: ADMIN, PIC, VIEWER)
 // =========================================================================
 Route::middleware(['auth', 'active'])->group(function () {

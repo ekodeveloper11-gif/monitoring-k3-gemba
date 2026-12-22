@@ -207,13 +207,17 @@ class CalendarController extends Controller
         $year = max(2020, min(2099, $request->integer('year') ?: now()->year));
 
         $payload = $this->buildTvPayload($year, $month);
+        $isPublicRoute = $request->routeIs('tv');
+        $isLoggedIn = auth()->check();
 
         return view('calendar.tv', [
             'initialPayload' => $payload,
             'month' => $month,
             'year' => $year,
-            'tvDataUrl' => route('calendar.tv.data', ['month' => $month, 'year' => $year]),
-            'exitUrl' => route('calendar.index', ['department_id' => 'all', 'month' => $month, 'year' => $year]),
+            'tvDataUrl' => route($isPublicRoute ? 'tv.data' : 'calendar.tv.data', ['month' => $month, 'year' => $year]),
+            'exitUrl' => $isLoggedIn
+                ? route('calendar.index', ['department_id' => 'all', 'month' => $month, 'year' => $year])
+                : route('login'),
         ]);
     }
 
